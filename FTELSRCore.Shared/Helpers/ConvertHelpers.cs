@@ -133,9 +133,28 @@ namespace FTELSRCore.Helpers
 
             string lastThree = phoneNumber[^3..];
 
-            string masked = new string('*', phoneNumber.Length - 3);
+            return $"***{lastThree}";
+        }
 
-            return masked + lastThree;
+        private static readonly string _patternNumberPhone =
+            @"(?<![A-Za-z0-9])(\+?84|0)(3[2-9]|5[6-9]|7[06-9]|8[0-9]|9[0-9])\d{7}(?![A-Za-z0-9])";
+
+        /// <summary>
+        /// Xử lý hàm để part phone number trong text, ví dụ: "Số điện thoại của tôi là 0987654321" → "Số điện thoại của tôi là ***321"
+        /// </summary>
+        /// <param name="text"></param>
+        /// <returns></returns>
+        public static string MaskPhoneInText(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return text;
+            }
+
+            return Regex.Replace(text, _patternNumberPhone, match =>
+            {
+                return MaskPhoneNumber(phoneNumber: match.Value);
+            });
         }
 
         /// <summary>
