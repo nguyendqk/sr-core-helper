@@ -206,13 +206,13 @@ namespace FTELSRCore.Data.SQL.Core
         /// Kiểm tra và thực thi một câu lệnh SQL với kiểu câu lệnh xác định, sử dụng tham số động.
         /// </summary>
         /// <param name="scriptSQLQuery">Câu lệnh SQL cần thực thi.</param>
+        /// <param name="context">Kết nối cơ sở dữ liệu (DbConnection) do caller cung cấp, phải đang mở.</param>
+        /// <param name="transaction">Phiên giao dịch của caller (có thể null).</param>
         /// <param name="parameters">Tham số động cho câu lệnh SQL.</param>
-        /// <param name="context">Đối tượng DbContext để truy cập cơ sở dữ liệu.</param>
-        /// <param name="transaction">Phiên giao dịch cơ sở dữ liệu.</param>
         /// <param name="commandTimeout">Thời gian chờ câu lệnh SQL (mặc định 30 giây).</param>
         /// <param name="commandType">Loại câu lệnh SQL (mặc định là CommandType.Text).</param>
         /// <param name="cancellationToken">Token hủy bỏ thao tác (tuỳ chọn).</param>
-        /// <returns>True nếu câu lệnh SQL thực thi thành công (với kết quả > 0), ngược lại là false.</returns>
+        /// <returns>True nếu có dòng bị ảnh hưởng hoặc câu lệnh chạy với NOCOUNT ON (kết quả khác 0), ngược lại là false.</returns>
         ///
         public virtual async Task<bool> IsExecuteNonQueryAsync(
             string scriptSQLQuery,
@@ -232,12 +232,17 @@ namespace FTELSRCore.Data.SQL.Core
                 return false;
             }
 
-            return await context.ExecuteAsync(
-                param: parameters,
-                sql: scriptSQLQuery,
-                commandType: commandType,
-                transaction: transaction,
-                commandTimeout: commandTimeout).ConfigureAwait(false) > 0;
+            // -1 (SET NOCOUNT ON) vẫn là thực thi thành công; chỉ 0 dòng bị ảnh hưởng mới là false.
+            int affected = await context.ExecuteAsync(
+                new CommandDefinition(
+                    commandText: scriptSQLQuery,
+                    parameters: parameters,
+                    transaction: transaction,
+                    commandTimeout: commandTimeout,
+                    commandType: commandType,
+                    cancellationToken: cancellationToken)).ConfigureAwait(false);
+
+            return affected != 0;
         }
 
         /// <summary>
@@ -245,7 +250,7 @@ namespace FTELSRCore.Data.SQL.Core
         /// </summary>
         /// <param name="id">ID của thực thể cần tìm.</param>
         /// <param name="cancellationToken">Token hủy bỏ thao tác (tuỳ chọn).</param>
-        /// <returns>Thực thể tìm thấy, hoặc giá trị null nếu không tìm thấy.</returns>
+        /// <returns>Thực thể tìm thấy, hoặc null nếu không tìm thấy hoặc đã bị xoá mềm (IsDeleted = true).</returns>
         ///
         public virtual async Task<TEntity> FindByIdAsync(
             object id, CancellationToken cancellationToken = default)
@@ -268,12 +273,17 @@ namespace FTELSRCore.Data.SQL.Core
                     TEntity entity = await createDbContext.Set<TEntity>()
                         .FindAsync(keyValues: [id], cancellationToken: ct).ConfigureAwait(false);
 
-                    if (entity is not null)
+                    if (entity is null)
                     {
-                        createDbContext.Entry(entity).State = EntityState.Detached;
+                        return null;
                     }
 
-                    return entity;
+                    // Bản ghi xoá mềm (IsDeleted = true) coi như không tồn tại, thống nhất với các hàm FindOne/FindAll.
+                    bool isSoftDeleted = CoreSQLWriteHelper.IsSoftDeleted(createDbContext, entity);
+
+                    createDbContext.Entry(entity).State = EntityState.Detached;
+
+                    return isSoftDeleted ? null : entity;
                 }, cancellationToken: cancellationToken);
         }
 
@@ -282,18 +292,22 @@ namespace FTELSRCore.Data.SQL.Core
         /// </summary>
         /// <param name="filters">Các bộ lọc được áp dụng để tìm kiếm thực thể.</param>
         /// <param name="isDeleted">Trạng thái "isDeleted" của thực thể (true hoặc false).</param>
+        /// <param name="selector">Biểu thức chiếu sang <typeparamref name="TDto"/>, được dịch thẳng xuống SQL (chỉ SELECT các cột cần dùng). Null thì lấy cả entity rồi map sang <typeparamref name="TDto"/> trong bộ nhớ.</param>
+        /// <param name="sorting">Tiêu chí sắp xếp do người dùng truyền vào, ví dụ: <c>s =&gt; s.Desc(x =&gt; x.CreatedDate).Asc(x =&gt; x.Id)</c> hoặc <c>s =&gt; s.Parse("createdDate desc, id")</c> với dữ liệu từ client. Null thì không sắp xếp; tên thuộc tính không hợp lệ bị bỏ qua.</param>
         /// <param name="cancellationToken">Token hủy bỏ thao tác (tuỳ chọn).</param>
         /// <returns>Đối tượng DTO của thực thể đầu tiên thỏa mãn bộ lọc và trạng thái "isDeleted", hoặc giá trị mặc định nếu không tìm thấy.</returns>
         ///
         public virtual async Task<TDto> FindOneSortDeletedAsync<TDto>(
             Expression<Func<TEntity, bool>>[] filters,
-            bool isDeleted = false, CancellationToken cancellationToken = default)
+            bool isDeleted = false,
+            Expression<Func<TEntity, TDto>> selector = null,
+            Func<SortBuilder<TEntity>, SortBuilder<TEntity>> sorting = null,
+            CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            TEntity result =
-                await _pipelineRead.ExecuteAsync(
-                    callback: async ct =>
+            return await _pipelineRead.ExecuteAsync(
+                callback: async ct =>
                     {
                         await using DBContextRead createDbContext =
                             await _dbContextRead.Value.CreateDbContextAsync(cancellationToken: ct);
@@ -307,11 +321,18 @@ namespace FTELSRCore.Data.SQL.Core
                             query = filters.Aggregate(query, (current, filter) => current.Where(filter));
                         }
 
-                        return await query.AsNoTracking().FirstOrDefaultAsync(ct);
+                        query = query.ApplySorting(SortBuilder<TEntity>.Resolve(sorting), createDbContext.Model.FindEntityType(typeof(TEntity)));
+
+                        if (selector is not null)
+                        {
+                            return await query.AsNoTracking().Select(selector).FirstOrDefaultAsync(ct);
+                        }
+
+                        TEntity result = await query.AsNoTracking().FirstOrDefaultAsync(ct);
+
+                        return result is null ? default : result.ProjectTo<TEntity, TDto>();
                     },
                     cancellationToken: cancellationToken);
-
-            return result is null ? default : result.ProjectTo<TEntity, TDto>();
         }
 
         /// <summary>
@@ -375,12 +396,14 @@ namespace FTELSRCore.Data.SQL.Core
         /// </summary>
         /// <param name="filters">Các bộ lọc được áp dụng để tìm kiếm thực thể.</param>
         /// <param name="isDeleted">Trạng thái "isDeleted" của thực thể (true hoặc false).</param>
+        /// <param name="sorting">Tiêu chí sắp xếp do người dùng truyền vào, ví dụ: <c>s =&gt; s.Desc(x =&gt; x.CreatedDate).Asc(x =&gt; x.Id)</c> hoặc <c>s =&gt; s.Parse("createdDate desc, id")</c> với dữ liệu từ client. Null thì không sắp xếp; tên thuộc tính không hợp lệ bị bỏ qua.</param>
         /// <param name="cancellationToken">Token hủy bỏ thao tác (tuỳ chọn).</param>
         /// <returns>Thực thể đầu tiên thỏa mãn bộ lọc và trạng thái "isDeleted", hoặc giá trị mặc định nếu không tìm thấy.</returns>
         ///
         public virtual async Task<TEntity> FindOneSortDeletedAsync(
             Expression<Func<TEntity, bool>>[] filters,
             bool isDeleted = false,
+            Func<SortBuilder<TEntity>, SortBuilder<TEntity>> sorting = null,
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -400,7 +423,9 @@ namespace FTELSRCore.Data.SQL.Core
                         query = filters.Aggregate(query, (current, filter) => current.Where(filter));
                     }
 
-                    return await query.AsNoTracking().FirstOrDefaultAsync(ct);
+                    query = query.ApplySorting(SortBuilder<TEntity>.Resolve(sorting), createDbContext.Model.FindEntityType(typeof(TEntity)));
+
+                        return await query.AsNoTracking().FirstOrDefaultAsync(ct);
                 },
                 cancellationToken: cancellationToken);
         }
@@ -410,18 +435,21 @@ namespace FTELSRCore.Data.SQL.Core
         /// </summary>
         /// <typeparam name="TDto">Kiểu dữ liệu DTO mà thực thể sẽ được chuyển đổi thành.</typeparam>
         /// <param name="filters">Các bộ lọc được áp dụng để tìm kiếm thực thể.</param>
+        /// <param name="selector">Biểu thức chiếu sang <typeparamref name="TDto"/>, được dịch thẳng xuống SQL (chỉ SELECT các cột cần dùng). Null thì lấy cả entity rồi map sang <typeparamref name="TDto"/> trong bộ nhớ.</param>
+        /// <param name="sorting">Tiêu chí sắp xếp do người dùng truyền vào, ví dụ: <c>s =&gt; s.Desc(x =&gt; x.CreatedDate).Asc(x =&gt; x.Id)</c> hoặc <c>s =&gt; s.Parse("createdDate desc, id")</c> với dữ liệu từ client. Null thì không sắp xếp; tên thuộc tính không hợp lệ bị bỏ qua.</param>
         /// <param name="cancellationToken">Token hủy bỏ thao tác (tuỳ chọn).</param>
         /// <returns>DTO của thực thể đầu tiên thỏa mãn bộ lọc, hoặc giá trị mặc định nếu không tìm thấy.</returns>
         ///
         public virtual async Task<TDto> FindOneAsync<TDto>(
             Expression<Func<TEntity, bool>>[] filters,
+            Expression<Func<TEntity, TDto>> selector = null,
+            Func<SortBuilder<TEntity>, SortBuilder<TEntity>> sorting = null,
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            TEntity result =
-                await _pipelineRead.ExecuteAsync(
-                    callback: async ct =>
+            return await _pipelineRead.ExecuteAsync(
+                callback: async ct =>
                     {
                         await using DBContextRead createDbContext =
                             await _dbContextRead.Value.CreateDbContextAsync(cancellationToken: ct);
@@ -433,22 +461,31 @@ namespace FTELSRCore.Data.SQL.Core
                             query = filters.Aggregate(query, (current, filter) => current.Where(filter));
                         }
 
-                        return await query.AsNoTracking().FirstOrDefaultAsync(ct);
+                        query = query.ApplySorting(SortBuilder<TEntity>.Resolve(sorting), createDbContext.Model.FindEntityType(typeof(TEntity)));
+
+                        if (selector is not null)
+                        {
+                            return await query.AsNoTracking().Select(selector).FirstOrDefaultAsync(ct);
+                        }
+
+                        TEntity result = await query.AsNoTracking().FirstOrDefaultAsync(ct);
+
+                        return result is null ? default : result.ProjectTo<TEntity, TDto>();
                     },
                     cancellationToken: cancellationToken);
-
-            return result is null ? default : result.ProjectTo<TEntity, TDto>();
         }
 
         /// <summary>
         /// Tìm một thực thể đầu tiên thỏa mãn các bộ lọc đã chỉ định.
         /// </summary>
         /// <param name="filters">Các bộ lọc được áp dụng để tìm kiếm thực thể.</param>
+        /// <param name="sorting">Tiêu chí sắp xếp do người dùng truyền vào, ví dụ: <c>s =&gt; s.Desc(x =&gt; x.CreatedDate).Asc(x =&gt; x.Id)</c> hoặc <c>s =&gt; s.Parse("createdDate desc, id")</c> với dữ liệu từ client. Null thì không sắp xếp; tên thuộc tính không hợp lệ bị bỏ qua.</param>
         /// <param name="cancellationToken">Token hủy bỏ thao tác (tuỳ chọn).</param>
         /// <returns>Thực thể đầu tiên thỏa mãn bộ lọc, hoặc null nếu không tìm thấy.</returns>
         ///
         public virtual async Task<TEntity> FindOneAsync(
             Expression<Func<TEntity, bool>>[] filters,
+            Func<SortBuilder<TEntity>, SortBuilder<TEntity>> sorting = null,
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -466,7 +503,9 @@ namespace FTELSRCore.Data.SQL.Core
                         query = filters.Aggregate(query, (current, filter) => current.Where(filter));
                     }
 
-                    return await query.AsNoTracking().FirstOrDefaultAsync(ct);
+                    query = query.ApplySorting(SortBuilder<TEntity>.Resolve(sorting), createDbContext.Model.FindEntityType(typeof(TEntity)));
+
+                        return await query.AsNoTracking().FirstOrDefaultAsync(ct);
                 },
                 cancellationToken: cancellationToken);
         }
@@ -477,19 +516,22 @@ namespace FTELSRCore.Data.SQL.Core
         /// <typeparam name="TDto">Kiểu DTO mà kết quả sẽ được chuyển đổi sang.</typeparam>
         /// <param name="filters">Các bộ lọc được áp dụng để tìm kiếm các thực thể.</param>
         /// <param name="isDeleted">Trạng thái xóa của các thực thể cần tìm (true nếu xóa, false nếu chưa xóa).</param>
+        /// <param name="selector">Biểu thức chiếu sang <typeparamref name="TDto"/>, được dịch thẳng xuống SQL (chỉ SELECT các cột cần dùng). Null thì lấy cả entity rồi map sang <typeparamref name="TDto"/> trong bộ nhớ.</param>
+        /// <param name="sorting">Tiêu chí sắp xếp do người dùng truyền vào, ví dụ: <c>s =&gt; s.Desc(x =&gt; x.CreatedDate).Asc(x =&gt; x.Id)</c> hoặc <c>s =&gt; s.Parse("createdDate desc, id")</c> với dữ liệu từ client. Null thì không sắp xếp; tên thuộc tính không hợp lệ bị bỏ qua.</param>
         /// <param name="cancellationToken">Token hủy bỏ thao tác (tuỳ chọn).</param>
         /// <returns>Danh sách các đối tượng DTO thỏa mãn bộ lọc và trạng thái xóa.</returns>
         ///
         public virtual async Task<List<TDto>> FindAllSortDeletedAsync<TDto>(
             Expression<Func<TEntity, bool>>[] filters,
             bool isDeleted = false,
+            Expression<Func<TEntity, TDto>> selector = null,
+            Func<SortBuilder<TEntity>, SortBuilder<TEntity>> sorting = null,
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            List<TEntity> result =
-                await _pipelineRead.ExecuteAsync(
-                    callback: async ct =>
+            return await _pipelineRead.ExecuteAsync(
+                callback: async ct =>
                     {
                         await using DBContextRead createDbContext =
                             await _dbContextRead.Value.CreateDbContextAsync(cancellationToken: ct);
@@ -503,11 +545,18 @@ namespace FTELSRCore.Data.SQL.Core
                             query = filters.Aggregate(query, (current, filter) => current.Where(filter));
                         }
 
-                        return await query.AsNoTracking().ToListAsync(ct);
+                        query = query.ApplySorting(SortBuilder<TEntity>.Resolve(sorting), createDbContext.Model.FindEntityType(typeof(TEntity)));
+
+                        if (selector is not null)
+                        {
+                            return await query.AsNoTracking().Select(selector).ToListAsync(ct);
+                        }
+
+                        List<TEntity> result = await query.AsNoTracking().ToListAsync(ct);
+
+                        return result.IsNullOrEmpty() ? [] : result.ProjectTo<TEntity, TDto>();
                     },
                     cancellationToken: cancellationToken);
-
-            return result.IsNullOrEmpty() ? [] : result.ProjectTo<TEntity, TDto>();
         }
 
         /// <summary>
@@ -515,12 +564,14 @@ namespace FTELSRCore.Data.SQL.Core
         /// </summary>
         /// <param name="filters">Các bộ lọc được áp dụng để tìm kiếm các thực thể.</param>
         /// <param name="isDeleted">Trạng thái xóa của các thực thể cần tìm (true nếu xóa, false nếu chưa xóa).</param>
+        /// <param name="sorting">Tiêu chí sắp xếp do người dùng truyền vào, ví dụ: <c>s =&gt; s.Desc(x =&gt; x.CreatedDate).Asc(x =&gt; x.Id)</c> hoặc <c>s =&gt; s.Parse("createdDate desc, id")</c> với dữ liệu từ client. Null thì không sắp xếp; tên thuộc tính không hợp lệ bị bỏ qua.</param>
         /// <param name="cancellationToken">Token hủy bỏ thao tác (tuỳ chọn).</param>
         /// <returns>Danh sách các thực thể thỏa mãn bộ lọc và trạng thái xóa.</returns>
         ///
         public virtual async Task<List<TEntity>> FindAllSortDeletedAsync(
             Expression<Func<TEntity, bool>>[] filters,
             bool isDeleted = false,
+            Func<SortBuilder<TEntity>, SortBuilder<TEntity>> sorting = null,
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -540,6 +591,8 @@ namespace FTELSRCore.Data.SQL.Core
                         {
                             query = filters.Aggregate(query, (current, filter) => current.Where(filter));
                         }
+
+                        query = query.ApplySorting(SortBuilder<TEntity>.Resolve(sorting), createDbContext.Model.FindEntityType(typeof(TEntity)));
 
                         return await query.AsNoTracking().ToListAsync(ct);
                     },
@@ -553,18 +606,21 @@ namespace FTELSRCore.Data.SQL.Core
         /// </summary>
         /// <typeparam name="TDto">Kiểu DTO để chuyển đổi các thực thể.</typeparam>
         /// <param name="filters">Các bộ lọc được áp dụng để tìm kiếm các thực thể.</param>
+        /// <param name="selector">Biểu thức chiếu sang <typeparamref name="TDto"/>, được dịch thẳng xuống SQL (chỉ SELECT các cột cần dùng). Null thì lấy cả entity rồi map sang <typeparamref name="TDto"/> trong bộ nhớ.</param>
+        /// <param name="sorting">Tiêu chí sắp xếp do người dùng truyền vào, ví dụ: <c>s =&gt; s.Desc(x =&gt; x.CreatedDate).Asc(x =&gt; x.Id)</c> hoặc <c>s =&gt; s.Parse("createdDate desc, id")</c> với dữ liệu từ client. Null thì không sắp xếp; tên thuộc tính không hợp lệ bị bỏ qua.</param>
         /// <param name="cancellationToken">Token hủy bỏ thao tác (tuỳ chọn).</param>
         /// <returns>Danh sách các đối tượng DTO thỏa mãn bộ lọc.</returns>
         ///
         public virtual async Task<List<TDto>> FindAllAsync<TDto>(
             Expression<Func<TEntity, bool>>[] filters,
+            Expression<Func<TEntity, TDto>> selector = null,
+            Func<SortBuilder<TEntity>, SortBuilder<TEntity>> sorting = null,
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            List<TEntity> result =
-                await _pipelineRead.ExecuteAsync(
-                    callback: async ct =>
+            return await _pipelineRead.ExecuteAsync(
+                callback: async ct =>
                     {
                         await using DBContextRead createDbContext =
                             await _dbContextRead.Value.CreateDbContextAsync(cancellationToken: ct);
@@ -576,22 +632,31 @@ namespace FTELSRCore.Data.SQL.Core
                             query = filters.Aggregate(query, (current, filter) => current.Where(filter));
                         }
 
-                        return await query.AsNoTracking().ToListAsync(ct);
+                        query = query.ApplySorting(SortBuilder<TEntity>.Resolve(sorting), createDbContext.Model.FindEntityType(typeof(TEntity)));
+
+                        if (selector is not null)
+                        {
+                            return await query.AsNoTracking().Select(selector).ToListAsync(ct);
+                        }
+
+                        List<TEntity> result = await query.AsNoTracking().ToListAsync(ct);
+
+                        return result.IsNullOrEmpty() ? [] : result.ProjectTo<TEntity, TDto>();
                     },
                     cancellationToken: cancellationToken);
-
-            return result.IsNullOrEmpty() ? [] : result.ProjectTo<TEntity, TDto>();
         }
 
         /// <summary>
         /// Tìm tất cả các thực thể trong cơ sở dữ liệu thỏa mãn các bộ lọc đã chỉ định.
         /// </summary>
         /// <param name="filters">Các bộ lọc được áp dụng để tìm kiếm các thực thể.</param>
+        /// <param name="sorting">Tiêu chí sắp xếp do người dùng truyền vào, ví dụ: <c>s =&gt; s.Desc(x =&gt; x.CreatedDate).Asc(x =&gt; x.Id)</c> hoặc <c>s =&gt; s.Parse("createdDate desc, id")</c> với dữ liệu từ client. Null thì không sắp xếp; tên thuộc tính không hợp lệ bị bỏ qua.</param>
         /// <param name="cancellationToken">Token hủy bỏ thao tác (tuỳ chọn).</param>
         /// <returns>Danh sách các thực thể thỏa mãn bộ lọc.</returns>
         ///
         public virtual async Task<List<TEntity>> FindAllAsync(
             Expression<Func<TEntity, bool>>[] filters,
+            Func<SortBuilder<TEntity>, SortBuilder<TEntity>> sorting = null,
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -609,6 +674,8 @@ namespace FTELSRCore.Data.SQL.Core
                         {
                             query = filters.Aggregate(query, (current, filter) => current.Where(filter));
                         }
+
+                        query = query.ApplySorting(SortBuilder<TEntity>.Resolve(sorting), createDbContext.Model.FindEntityType(typeof(TEntity)));
 
                         return await query.AsNoTracking().ToListAsync(ct);
                     },
@@ -648,11 +715,8 @@ namespace FTELSRCore.Data.SQL.Core
                 entity: entity, cancellationToken: cancellationToken);
 
             result =
-                await _pipelineWrite.ExecuteAsync(
-                    async ct =>
-                        await createDbContext.SaveChangesAsync(
-                            audit: auditLog, cancellationToken: ct).ConfigureAwait(false),
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                await CoreSQLWriteHelper.SaveAsync(
+                    createDbContext, _pipelineWrite, _logger, auditLog, cancellationToken);
 
             return result;
         }
@@ -686,15 +750,10 @@ namespace FTELSRCore.Data.SQL.Core
             await context.Set<TEntity>().AddAsync(entity: entity, cancellationToken: cancellationToken);
 
             result =
-                await _pipelineWrite.ExecuteAsync(
-                    async ct =>
-                        await context.SaveChangesAsync(
-                            audit: auditLog, cancellationToken: ct).ConfigureAwait(false),
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                await CoreSQLWriteHelper.SaveAsync(
+                    context, _pipelineWrite, _logger, auditLog, cancellationToken);
 
-            return result is 0
-                ? (Result: 0, Data: entity)
-                : (Result: result, Data: entity);
+            return (Result: result, Data: entity);
         }
 
         /// <summary>
@@ -712,6 +771,8 @@ namespace FTELSRCore.Data.SQL.Core
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            entities = entities as IReadOnlyCollection<TEntity> ?? entities?.ToList();
+
             if (entities.IsNullOrEmpty())
             {
                 _logger.FailLogic(nameof(CoreSQL<TEntity, DBContextRead, DBContextWrite>), nameof(CreateAsync), "entities is empty");
@@ -728,11 +789,8 @@ namespace FTELSRCore.Data.SQL.Core
                 entities: entities, cancellationToken: cancellationToken);
 
             result =
-                await _pipelineWrite.ExecuteAsync(
-                    async ct =>
-                        await createDbContext.SaveChangesAsync(
-                            audit: auditLog, cancellationToken: ct).ConfigureAwait(false),
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                await CoreSQLWriteHelper.SaveAsync(
+                    createDbContext, _pipelineWrite, _logger, auditLog, cancellationToken);
 
             return result;
         }
@@ -754,6 +812,8 @@ namespace FTELSRCore.Data.SQL.Core
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            entities = entities as IReadOnlyCollection<TEntity> ?? entities?.ToList();
+
             if (entities.IsNullOrEmpty())
             {
                 _logger.FailLogic(nameof(CoreSQL<TEntity, DBContextRead, DBContextWrite>), nameof(CreateAsync), "entities is empty");
@@ -767,23 +827,10 @@ namespace FTELSRCore.Data.SQL.Core
                 entities: entities, cancellationToken: cancellationToken);
 
             result =
-                await _pipelineWrite.ExecuteAsync(
-                    async ct =>
-                        await context.SaveChangesAsync(
-                            audit: auditLog, cancellationToken: ct).ConfigureAwait(false),
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                await CoreSQLWriteHelper.SaveAsync(
+                    context, _pipelineWrite, _logger, auditLog, cancellationToken);
 
-            switch (result is 0)
-            {
-                case true:
-                    {
-                        return (Result: 0, Data: entities);
-                    }
-                case false:
-                    {
-                        return (Result: result, Data: entities);
-                    }
-            }
+            return (Result: result, Data: entities);
         }
 
         /// <summary>
@@ -815,14 +862,11 @@ namespace FTELSRCore.Data.SQL.Core
             await using DBContextWrite createDbContext =
                 await _dbContextWrite.Value.CreateDbContextAsync(cancellationToken: cancellationToken);
 
-            createDbContext.Set<TEntity>().Update(entity: entity);
+            CoreSQLWriteHelper.ApplyUpdate(createDbContext, entity);
 
             result =
-                await _pipelineWrite.ExecuteAsync(
-                    async ct =>
-                        await createDbContext.SaveChangesAsync(
-                            audit: auditLog, cancellationToken: ct).ConfigureAwait(false),
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                await CoreSQLWriteHelper.SaveAsync(
+                    createDbContext, _pipelineWrite, _logger, auditLog, cancellationToken);
 
             return result;
         }
@@ -853,26 +897,13 @@ namespace FTELSRCore.Data.SQL.Core
 
             int result = 0;
 
-            context.Set<TEntity>().Update(entity: entity);
+            CoreSQLWriteHelper.ApplyUpdate(context, entity);
 
             result =
-                await _pipelineWrite.ExecuteAsync(
-                    async ct =>
-                        await context.SaveChangesAsync(
-                            audit: auditLog, cancellationToken: ct).ConfigureAwait(false),
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                await CoreSQLWriteHelper.SaveAsync(
+                    context, _pipelineWrite, _logger, auditLog, cancellationToken);
 
-            switch (result is 0)
-            {
-                case true:
-                    {
-                        return (Result: 0, Data: entity);
-                    }
-                case false:
-                    {
-                        return (Result: result, Data: entity);
-                    }
-            }
+            return (Result: result, Data: entity);
         }
 
         /// <summary>
@@ -890,6 +921,8 @@ namespace FTELSRCore.Data.SQL.Core
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            entities = entities as IReadOnlyCollection<TEntity> ?? entities?.ToList();
+
             if (entities.IsNullOrEmpty())
             {
                 _logger.FailLogic(nameof(CoreSQL<TEntity, DBContextRead, DBContextWrite>), nameof(UpdateAsync), "entities is empty");
@@ -902,14 +935,11 @@ namespace FTELSRCore.Data.SQL.Core
             await using DBContextWrite createDbContext =
                  await _dbContextWrite.Value.CreateDbContextAsync(cancellationToken: cancellationToken);
 
-            createDbContext.Set<TEntity>().UpdateRange(entities: entities);
+            CoreSQLWriteHelper.ApplyUpdateRange(createDbContext, entities);
 
             result =
-                await _pipelineWrite.ExecuteAsync(
-                    async ct =>
-                        await createDbContext.SaveChangesAsync(
-                            audit: auditLog, cancellationToken: ct).ConfigureAwait(false),
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                await CoreSQLWriteHelper.SaveAsync(
+                    createDbContext, _pipelineWrite, _logger, auditLog, cancellationToken);
 
             return result;
         }
@@ -931,6 +961,8 @@ namespace FTELSRCore.Data.SQL.Core
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            entities = entities as IReadOnlyCollection<TEntity> ?? entities?.ToList();
+
             if (entities.IsNullOrEmpty())
             {
                 _logger.FailLogic(nameof(CoreSQL<TEntity, DBContextRead, DBContextWrite>), nameof(UpdateAsync), "entities is empty");
@@ -940,26 +972,13 @@ namespace FTELSRCore.Data.SQL.Core
 
             int result = 0;
 
-            context.Set<TEntity>().UpdateRange(entities: entities);
+            CoreSQLWriteHelper.ApplyUpdateRange(context, entities);
 
             result =
-                await _pipelineWrite.ExecuteAsync(
-                    async ct =>
-                        await context.SaveChangesAsync(
-                            audit: auditLog, cancellationToken: ct).ConfigureAwait(false),
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                await CoreSQLWriteHelper.SaveAsync(
+                    context, _pipelineWrite, _logger, auditLog, cancellationToken);
 
-            switch (result is 0)
-            {
-                case true:
-                    {
-                        return (Result: 0, Data: entities);
-                    }
-                case false:
-                    {
-                        return (Result: result, Data: entities);
-                    }
-            }
+            return (Result: result, Data: entities);
         }
     }
 

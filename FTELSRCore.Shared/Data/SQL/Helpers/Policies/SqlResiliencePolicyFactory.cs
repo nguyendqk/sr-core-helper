@@ -36,6 +36,22 @@ namespace FTELSRCore.Data.SQL.Helpers.Policies
         ];
 
         /// <summary>
+        /// SQL errors an toàn để retry khi GHI: chắc chắn lệnh chưa được thực thi hoặc đã bị server rollback hoàn toàn.
+        /// Cố ý KHÔNG gồm -2 (timeout), -1 và 64 (mất kết nối giữa chừng): lúc đó không biết dữ liệu đã commit hay chưa,
+        /// retry có thể ghi trùng bản ghi.
+        /// </summary>
+        ///
+        private static readonly HashSet<int> WriteSafeRetrySqlErrors =
+        [
+            233,    // Connection initialization error (chưa gửi lệnh)
+            1205,   // Deadlock victim (đã rollback)
+            40613,  // Azure SQL database unavailable
+            49918,  // Not enough resources (bị từ chối trước khi chạy)
+            49919,  // Cannot process create/update request
+            49920   // Too many operations
+        ];
+
+        /// <summary>
         /// SQL errors chỉ ra server/connection thực sự gặp sự cố (trigger CB)
         /// </summary>
         ///
@@ -146,7 +162,7 @@ namespace FTELSRCore.Data.SQL.Helpers.Policies
         }
 
         /// <summary>
-        /// Pipeline cho SQL Write: retry 1 lần CHỈ connection error, CB 50%/10req/15s → break 60s.
+        /// Pipeline cho SQL Write: retry 1 lần CHỈ lỗi chắc chắn chưa ghi / đã rollback (xem WriteSafeRetrySqlErrors), CB 50%/10req/15s → break 60s.
         /// </summary>
         /// <param name="builder"></param>
         /// <param name="logger"></param>
@@ -228,17 +244,18 @@ namespace FTELSRCore.Data.SQL.Helpers.Policies
             {
                 return handleAllTransient
                     ? RetryableSqlErrors.Contains(sqlEx.Number)
-                    : ConnectionLevelSqlErrors.Contains(sqlEx.Number);
+                    : WriteSafeRetrySqlErrors.Contains(sqlEx.Number);
             }
 
-            if (ex is SocketException) return true;
-
-            if (handleAllTransient)
+            if (!handleAllTransient)
             {
-                return ex is TimeoutException || (ex is DbException && ex is not SqlException);
+                // Ghi: không xác định được SqlException thì không biết lệnh đã chạy chưa, không retry.
+                return false;
             }
 
-            return false;
+            return ex is SocketException
+                || ex is TimeoutException
+                || (ex is DbException && ex is not SqlException);
         }
 
         /// <summary>
