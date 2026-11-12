@@ -220,24 +220,6 @@ namespace FTELSRCore.Helpers
         }
 
         /// <summary>
-        /// Loại bỏ dấu tiếng Việt ra khỏi chuỗi.
-        /// </summary>
-        /// <param name="text">Chuỗi tiếng Việt có dấu.</param>
-        /// <returns>Chuỗi không dấu.</returns>
-        ///
-        public static string UnsignViet(string text)
-        {
-            if (string.IsNullOrWhiteSpace(text))
-            {
-                return string.Empty;
-            }
-
-            return new Regex(@"\p{M}")
-                 .Replace(text.Normalize(NormalizationForm.FormD), string.Empty)
-                 .Normalize(NormalizationForm.FormC);
-        }
-
-        /// <summary>
         /// Loại bỏ dấu (diacritics) khỏi chuỗi, dùng cho Unicode nói chung và hỗ trợ tiếng Việt.
         /// </summary>
         /// <param name="text">Chuỗi đầu vào.</param>
@@ -541,6 +523,29 @@ namespace FTELSRCore.Helpers
             }
 
             #endregion --------------- ConvertGroupToWords ---------------
+        }
+
+        public static string MaskKeepLastThreeChars(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return string.Empty;
+            }
+
+            string text = new string(value.Where(char.IsDigit).ToArray());
+            object result;
+            if (text.Length > 3)
+            {
+                int length = text.Length;
+                int num = length - 3;
+                result = "***" + text.Substring(num, length - num);
+            }
+            else
+            {
+                result = "***";
+            }
+
+            return (string)result;
         }
 
         /// <summary>

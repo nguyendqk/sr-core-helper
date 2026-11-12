@@ -156,6 +156,9 @@
             /// <summary>Lỗi produce, consume, consumer lag Kafka.</summary>
             public const string MQ_KAFKA = "MQ_KAFKA";
 
+            /// <summary>LỗiMinIO.</summary>
+            public const string MinIO = "MinIO";
+
             /// <summary>Lỗi kết nối, publish, subscribe RabbitMQ.</summary>
             public const string MQ_RABBITMQ = "MQ_RABBITMQ";
         }

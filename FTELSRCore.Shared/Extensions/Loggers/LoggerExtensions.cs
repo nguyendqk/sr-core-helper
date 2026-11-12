@@ -1,9 +1,9 @@
-using Confluent.Kafka;
 using FTELSRCore.Extensions.Loggers.Helpers;
 using MongoDB.Bson;
 using MongoDB.Bson.IO;
 using MongoDB.Bson.Serialization;
 using MongoDB.Driver;
+using System.Net;
 using System.Text.Json;
 using static FTELSRCore.Infrastructure.Extensions.Helpers.SerilogProviderExtensions.Formatters.SRKafkaLogFormatter;
 
@@ -15,6 +15,29 @@ namespace FTELSRCore.Extensions.Loggers
         Normal = 2,
         Slow = 3,
         TimeoutRisk = 4
+    }
+
+    internal static class HttpStatusCodeExtensions
+    {
+        internal static LogLevel GetLogLevel(this int statusCode)
+        {
+            return statusCode switch
+            {
+                >= (int)HttpStatusCode.OK and < (int)HttpStatusCode.Ambiguous
+                    => LogLevel.Information,
+
+                (int)HttpStatusCode.NotModified or (int)HttpStatusCode.NotFound
+                    => LogLevel.Debug,
+
+                >= (int)HttpStatusCode.BadRequest and < (int)HttpStatusCode.InternalServerError
+                    => LogLevel.Warning,
+
+                >= (int)HttpStatusCode.InternalServerError
+                    => LogLevel.Error,
+
+                _ => LogLevel.Information
+            };
+        }
     }
 
     internal static class EventIds
@@ -468,15 +491,17 @@ namespace FTELSRCore.Extensions.Loggers
             string uriWithQuery = "",
             DirectionType direction = DirectionType.Inbound)
         {
+            _ = int.TryParse(statusCode, out var statusCodeToInt) ? statusCodeToInt : 0;
+
             logger.Log(
-                LogLevel.Information,
+               HttpStatusCodeExtensions.GetLogLevel(statusCode: statusCodeToInt),
                 new EventId(EventIds.HttpResult, nameof(HttpResultWithTracing)),
                 "------------HTTP------------ {ClassName} - {MethodName} " +
                 "- [HttpMethod:{HttpMethod} :: Endpoint:{Endpoint}.{EndpointWithQuery} :: SystemOwner:{SystemOwner}({Direction}) :: HttpStatusCode:{HttpStatusCode} :: Latency:{ResponseTimeMs}ms -> LatencyRating:{LatencyRating}] " +
                 "- [ErrorCategory: {ErrorCategory}] -- response HTTP result: {Message}",
                 className, methodName, httpMethod, uri, uriWithQuery, systemOwner, direction, statusCode,
                 responseTimeMs, LatencyRatingData(latency: responseTimeMs),
-                LoggerErrorCategoriesHelper.ApiCategory.ResolveCategory(statusCode: (int.TryParse(statusCode, out var statusCodeToInt) ? statusCodeToInt : 0)), message switch
+                LoggerErrorCategoriesHelper.ApiCategory.ResolveCategory(statusCode: statusCodeToInt), message switch
                 {
                     null => string.Empty,
 
@@ -693,6 +718,20 @@ namespace FTELSRCore.Extensions.Loggers
         public static void ConnectionErrorRedis(this ILogger logger, string className, string methodName, Exception e, object message = null)
         {
             ConnectionError(logger, className, methodName, LoggerErrorCategoriesHelper.InfrastructureCategory.DB_REDIS, e: e, message: message switch
+            {
+                null => string.Empty,
+
+                int value => value,
+
+                string value => value,
+
+                _ => JsonSerializer.Serialize(message)
+            });
+        }
+
+        public static void ConnectionErrorMinIO(this ILogger logger, string className, string methodName, Exception e, object message = null)
+        {
+            ConnectionError(logger, className, methodName, LoggerErrorCategoriesHelper.InfrastructureCategory.MinIO, e: e, message: message switch
             {
                 null => string.Empty,
 

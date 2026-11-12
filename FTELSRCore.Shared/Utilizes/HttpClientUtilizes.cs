@@ -1,4 +1,5 @@
 ﻿using FTELSRCore.Models.Https;
+using Microsoft.AspNetCore.Mvc;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Reflection;
@@ -8,6 +9,23 @@ using System.Text.Json.Serialization;
 
 namespace FTELSRCore.Utilizes
 {
+    public static class SRHttpResponseHelper
+    {
+        public static IActionResult ToActionResult(IResult result)
+        {
+            ArgumentNullException.ThrowIfNull(result);
+
+            return result.Code switch
+            {
+                204 => new NoContentResult(),
+                _ => new ObjectResult(result)
+                {
+                    StatusCode = result.Code
+                }
+            };
+        }
+    }
+
     public abstract class FormatOptions
     {
         public string UserName { get; init; }
