@@ -220,28 +220,32 @@ namespace FTELSRCore.Helpers
         }
 
         /// <summary>
-        /// Loại bỏ dấu (diacritics) khỏi chuỗi, dùng cho Unicode nói chung và hỗ trợ tiếng Việt.
+        /// Loại bỏ dấu (diacritics) khỏi chuỗi Unicode, hỗ trợ tiếng Việt.
+        /// Hỗ trợ Unicode NFC, NFD và ký tự Đ/đ.
         /// </summary>
         /// <param name="text">Chuỗi đầu vào.</param>
         /// <returns>Chuỗi không dấu.</returns>
-        ///
         public static string RemoveDiacritics(string text)
         {
             if (string.IsNullOrWhiteSpace(text))
             {
-                return text;
+                return string.Empty;
             }
 
-            // Xử lý Đ/đ - ký tự đặc biệt duy nhất của tiếng Việt
-            text = text.Replace("Đ", "D").Replace("đ", "d");
+            text = text
+                .Replace('Đ', 'D')
+                .Replace('đ', 'd');
 
             var normalizedString = text.Normalize(NormalizationForm.FormD);
-            var stringBuilder = new StringBuilder();
+            var stringBuilder = new StringBuilder(normalizedString.Length);
 
             foreach (var c in normalizedString)
             {
-                var unicodeCategory = CharUnicodeInfo.GetUnicodeCategory(c);
-                if (unicodeCategory != UnicodeCategory.NonSpacingMark)
+                var category = CharUnicodeInfo.GetUnicodeCategory(c);
+
+                if (category != UnicodeCategory.NonSpacingMark &&
+                    category != UnicodeCategory.SpacingCombiningMark &&
+                    category != UnicodeCategory.EnclosingMark)
                 {
                     stringBuilder.Append(c);
                 }

@@ -17,21 +17,6 @@ namespace FTELSRCore.Infrastructure.Extensions.Helpers.OpenTelemetryExtensions
                 .ConfigureResource(resource =>
                 {
                     resource.AddService(model.ServiceName);
-                })
-                .AddAspNetCoreInstrumentation(options =>
-                {
-                    options.RecordException = true;
-                })
-                .AddHttpClientInstrumentation(options =>
-                {
-                    options.RecordException = true;
-                    options.FilterHttpRequestMessage = _ => true;
-
-                    options.EnrichWithHttpRequestMessage = (activity, request) =>
-                    {
-                        activity.DisplayName =
-                            $"{request.Method} {request.RequestUri?.AbsolutePath}";
-                    };
                 });
         }
 
