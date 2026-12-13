@@ -7,36 +7,30 @@ namespace FTELSRCore.Caches.Helpers
         private static readonly FusionCacheEntryOptions FusionCacheEntryOptions =
             new FusionCacheEntryOptions
             {
-                // TTL logic của dữ liệu
-                Duration = TimeSpan.FromMinutes(5),
+                // Cache dữ liệu bình thường
+                Duration = TimeSpan.FromMinutes(1),
 
-                // Bật fail-safe để khi Redis/backend lỗi vẫn trả stale data
+                // Cho phép sử dụng dữ liệu cũ khi backend lỗi
                 IsFailSafeEnabled = true,
 
-                // Stale data được phép dùng tối đa 30 phút khi có sự cố
+                // Dữ liệu cũ được phép sử dụng tối đa 30 phút
                 FailSafeMaxDuration = TimeSpan.FromMinutes(30),
 
-                // Khi đang fail-safe, "ghim" 30s để tránh request nào cũng retry dồn dập
+                // Hạn chế retry Factory liên tục khi đang fail-safe
                 FailSafeThrottleDuration = TimeSpan.FromSeconds(60),
 
-                // Nếu backend đôi lúc chậm hợp lệ
-                FactoryHardTimeout = TimeSpan.FromSeconds(2),
+                // Factory: thời gian xử lý nghiệp vụ
+                FactorySoftTimeout = TimeSpan.FromSeconds(2),
+                FactoryHardTimeout = TimeSpan.FromSeconds(5),
 
-                //Nếu thấy stale trả quá thường xuyên
-                FactorySoftTimeout = TimeSpan.FromMilliseconds(200),
-
-                // Timeout mềm cho mỗi thao tác Redis:
-                // Quá 1s thì ưu tiên fallback nhanh để giữ latency API
+                // Redis L2
                 DistributedCacheSoftTimeout = TimeSpan.FromSeconds(1),
-
-                // Timeout cứng cho mỗi thao tác Redis:
-                // Quá 2s thì dừng chờ Redis để tránh nghẽn request/thread
                 DistributedCacheHardTimeout = TimeSpan.FromSeconds(2),
 
-                // Thực hiện chạy các lệnh nền xử lý tác vụ.
+                // Backplane chạy nền
                 AllowBackgroundBackplaneOperations = true,
 
-                // Không chạy Redis operation kiểu nền để behavior dễ kiểm soát khi sự cố
+                // Redis operation không chạy nền
                 AllowBackgroundDistributedCacheOperations = false
             };
 

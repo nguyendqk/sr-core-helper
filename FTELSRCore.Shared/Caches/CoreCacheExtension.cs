@@ -30,7 +30,7 @@ namespace FTELSRCore.Caches
                                                             Func<ValueTask<TOut>> func,
                                                             StepCache step = StepCache.None,
                                                             FusionCacheEntryOptions options = null,
-                                                            int cancellationTokenTime = 3,
+                                                            int cancellationTokenTime = 5,
                                                             CancellationToken cancellationToken = default) where TOut : class
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -51,6 +51,10 @@ namespace FTELSRCore.Caches
                  CancellationTokenHelper.CreateLinkedTokenWithTimeout(cancellationToken, cancellationTokenTime);
 
             options = FusionCacheEntryOptions(expiredMinutes, options);
+
+            options.FactorySoftTimeout = TimeSpan.FromSeconds(cancellationTokenTime);
+
+            options.FactoryHardTimeout = TimeSpan.FromSeconds(cancellationTokenTime + 1);
 
             switch (step)
             {
@@ -354,6 +358,10 @@ namespace FTELSRCore.Caches
             {
                 options = FusionCacheEntryOptions(expiredMinutes, options);
 
+                options.FactorySoftTimeout = TimeSpan.FromSeconds(cancellationTokenTime);
+
+                options.FactoryHardTimeout = TimeSpan.FromSeconds(cancellationTokenTime + 1);
+
                 switch (step)
                 {
                     case StepCache.Local:
@@ -590,11 +598,11 @@ namespace FTELSRCore.Caches
         #region ::::::::::::::::: CONFIGURATION :::::::::::::::::
 
         /// <summary>
-        ///  Nếu cache dưới 15 phút thì không cần set thời gian bảo hiểm.
+        /// Chỉ bật FailSafe khi thời gian cache từ 15 phút trở lên.
+        /// Cache dưới 15 phút không cần sử dụng dữ liệu dự phòng.
         /// </summary>
-        /// <param name="durationTime">Thời gian muốn cache lại</param>
-        /// <returns></returns>
-        ///
+        /// <param name="durationTime">Thời gian lưu cache.</param>
+        /// <returns>True nếu cần bật FailSafe.</returns>
         private static bool IsFailSafeEnabled(TimeSpan durationTime)
         {
             return durationTime >= TimeSpan.FromMinutes(15);
@@ -614,12 +622,18 @@ namespace FTELSRCore.Caches
                 ? CoreCacheHelper.FusionCacheEntryOptionsDefault().Duplicate()
                 : options.Duplicate();
 
-            options.Duration = expiredMinutes <= 0 ? TimeSpan.FromMinutes(5) : TimeSpan.FromMinutes(expiredMinutes);
+            // Chỉ tăng TTL khi người dùng cấu hình lớn hơn mặc định
+            if (expiredMinutes > options.Duration.TotalMinutes)
+            {
+                options.Duration = TimeSpan.FromMinutes(expiredMinutes);
+            }
 
+            // Fail-safe
             options.IsFailSafeEnabled = IsFailSafeEnabled(options.Duration);
 
-            options.FailSafeMaxDuration =
-                options.IsFailSafeEnabled is true ? options.Duration + TimeSpan.FromMinutes(15) : TimeSpan.Zero;
+            options.FailSafeMaxDuration = options.IsFailSafeEnabled
+                ? options.Duration + TimeSpan.FromMinutes(15)
+                : TimeSpan.Zero;
 
             return options;
         }
